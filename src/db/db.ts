@@ -18,6 +18,13 @@ export type Comment = Readonly<{
   deleted?: boolean | string
   /** 产生这条记录的设备 / 安装 ID */
   deviceId: string
+  /** 从 Notion 合并进来的记录：只追加到本机，不再回推 Notion */
+  imported?: boolean
+  /** 远程原始行签名，用于增量拉取幂等去重 */
+  remoteKey?: string
+  /** 远程原始行 id / commentId（本机重新编号后仍保留，用于衔接后续远程版本） */
+  originId?: number
+  originCommentId?: number
 }>
 
 /** 当前生效的快照 */

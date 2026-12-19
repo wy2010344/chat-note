@@ -160,46 +160,74 @@ describe('Notion 同步服务（保持原逻辑 + 设备 ID 追踪）', () => {
     }
   })
 
-  it('fetchRemoteRecords 按游标拉取全部批次、按行 id 去重且不改写本地同步游标', async () => {
+  it('fetchRemoteBatches 按游标拉取全部批次并保留页面 id 与原始行，且不改写本地同步游标', async () => {
     const table: SyncTable = {
       notionDBId: 'sync-db',
       properties: { deviceId: { id: 'deviceId' } },
     }
     localStorage.setItem(CONFIG_KEY, SuperJSON.stringify(table))
-    const page = (rows: any[]) => ({
+    const page = (id: string, rows: any[], extra: Record<string, any> = {}) => ({
+      id,
       properties: {
         content: {
           rich_text: [{ plain_text: SuperJSON.stringify(rows) }],
         },
+        ...extra,
       },
     })
-    const query = vi
-      .fn()
-      .mockResolvedValueOnce({
-        results: [
-          page([
-            { id: 1, content: { content: 'a' } },
-            { id: 2, content: { content: 'b' } },
-          ]),
-        ],
-        has_more: true,
-        next_cursor: 'cursor-2',
-      })
-      .mockResolvedValueOnce({
-        results: [
-          page([
-            { id: 2, content: { content: 'b' } },
-            { id: 3, content: { content: 'c' } },
-          ]),
-        ],
-        has_more: false,
-      })
+    const firstResponse = {
+      results: [
+        page(
+          'batch-1',
+          [
+            { id: 1, content: { content: 'a' }, deviceId: 'dev-a' },
+            { id: 2, content: { content: 'b' }, deviceId: 'dev-a' },
+          ],
+          {
+            fromId: { number: 1 },
+            toId: { number: 2 },
+            createTime: { number: 100 },
+            deviceId: { rich_text: [{ plain_text: 'dev-a' }] },
+          },
+        ),
+      ],
+      has_more: true,
+      next_cursor: 'cursor-2',
+    }
+    const secondResponse = {
+      results: [
+        page('batch-2', [
+          // 不同设备复用相同 id 的不同内容，不能被按 id 合并掉
+          { id: 1, content: { content: 'a-from-b' }, deviceId: 'dev-b' },
+          { id: 2, content: { content: 'b' }, deviceId: 'dev-a' },
+          { id: 3, content: { content: 'c' }, deviceId: 'dev-a' },
+        ]),
+        // 无法解析或缺少 page id 的脏数据直接跳过
+        { properties: { content: { rich_text: [{ plain_text: 'not-json' }] } } },
+        { id: 'no-content', properties: {} },
+      ],
+      has_more: false,
+    }
+    const query = vi.fn(async (args: any) =>
+      args.start_cursor === 'cursor-2' ? secondResponse : firstResponse,
+    )
     const fake = createFakeClient({ query })
     const service = new NotionConfigService(CONFIG_KEY, createMerge([]), fake.client)
 
+    const batches = await service.fetchRemoteBatches()
+    expect(batches.map((batch) => batch.pageId)).toEqual(['batch-1', 'batch-2'])
+    expect(batches[0].toId).toBe(2)
+    expect(batches[0].createTime).toBe(100)
+    expect(batches[0].deviceId).toBe('dev-a')
+    expect(batches[0].rows).toHaveLength(2)
+
     const rows = await service.fetchRemoteRecords()
-    expect(rows.map((row) => row.id)).toEqual([1, 2, 3])
-    expect(query).toHaveBeenCalledTimes(2)
+    expect(rows).toHaveLength(5)
+    expect(rows.filter((row) => row.id === 1).map((row) => row.content.content)).toEqual([
+      'a',
+      'a-from-b',
+    ])
+    expect(query).toHaveBeenCalledTimes(4)
     expect(query.mock.calls[1][0].start_cursor).toBe('cursor-2')
     // 只读拉取不应推进同步游标
     expect(localStorage.getItem('comments_notion_lastSyncId')).toBeNull()

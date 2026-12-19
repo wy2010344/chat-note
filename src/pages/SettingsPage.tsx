@@ -51,14 +51,27 @@ export function SettingsPage() {
   }
 
   const handleSync = async () => {
-    const synced = await syncNow()
+    const outcome = await syncNow()
     const next = getNotionSyncSnapshot()
     if (next.status === 'error') {
       toast(`同步失败：${next.error ?? '未知错误'}`, 'error')
-    } else if (synced) {
-      toast('已同步到 Notion', 'success')
+      return
+    }
+    if (outcome.offline) {
+      toast('当前离线，无法同步', 'error')
+      return
+    }
+    const parts: string[] = []
+    if (outcome.addedRows > 0) {
+      parts.push(`拉取合并 ${outcome.addedNotes} 条笔记（${outcome.addedRows} 条历史）`)
+    }
+    if (outcome.pushed) {
+      parts.push('已推送本机新增记录')
+    }
+    if (parts.length) {
+      toast(parts.join('，'), 'success')
     } else {
-      toast('没有新的记录需要同步')
+      toast('已是最新，没有需要同步的记录')
     }
   }
 
@@ -171,14 +184,28 @@ export function SettingsPage() {
                   </span>
                 </div>
                 <p className="mt-1 text-xs leading-5 text-stone-500 dark:text-stone-400">
-                  保持原有逻辑：应用启动时若距上次同步超过 12 小时会自动把新增的历史记录同步到 Notion，同步记录标题与
-                  deviceId 字段都会标明来源设备。开发模式（vite dev）连接的是 Notion 中 environment=development
+                  应用启动、恢复联网或点击同步时，会先拉取 Notion 同步库中的新批次并按历史链增量合并到本机（只追加，不覆盖本机已有笔记），再把本机新增记录推送上去；推送保持距上次检查超过
+                  12 小时才自动触发的原逻辑。开发模式（vite dev）连接的是 Notion 中 environment=development
                   的同步库，与原开发环境一致。
                 </p>
 
                 <dl className="mt-3 grid grid-cols-1 gap-1.5 rounded-xl bg-stone-50 px-3 py-2.5 text-xs sm:grid-cols-2 dark:bg-stone-950/70">
                   <div className="flex items-center justify-between gap-2 sm:justify-start sm:gap-1.5">
-                    <dt className="text-stone-400">上次同步</dt>
+                    <dt className="text-stone-400">上次拉取</dt>
+                    <dd className="text-stone-600 dark:text-stone-300">
+                      {syncState.lastPullAt
+                        ? `${formatDateTime(syncState.lastPullAt)}（${fromNow(syncState.lastPullAt)}）`
+                        : '尚未拉取'}
+                    </dd>
+                  </div>
+                  <div className="flex items-center justify-between gap-2 sm:justify-start sm:gap-1.5">
+                    <dt className="text-stone-400">已合并批次</dt>
+                    <dd className="font-mono text-stone-600 dark:text-stone-300">
+                      {syncState.appliedBatches}
+                    </dd>
+                  </div>
+                  <div className="flex items-center justify-between gap-2 sm:justify-start sm:gap-1.5">
+                    <dt className="text-stone-400">上次推送检查</dt>
                     <dd className="text-stone-600 dark:text-stone-300">
                       {syncState.lastSyncAt
                         ? `${formatDateTime(syncState.lastSyncAt)}（${fromNow(syncState.lastSyncAt)}）`
@@ -186,7 +213,7 @@ export function SettingsPage() {
                     </dd>
                   </div>
                   <div className="flex items-center justify-between gap-2 sm:justify-start sm:gap-1.5">
-                    <dt className="text-stone-400">已同步记录</dt>
+                    <dt className="text-stone-400">推送游标（行 id）</dt>
                     <dd className="font-mono text-stone-600 dark:text-stone-300">
                       {syncState.lastRecordId ?? '—'}
                     </dd>
@@ -214,7 +241,7 @@ export function SettingsPage() {
                     ) : (
                       <RefreshCw className="h-4 w-4" />
                     )}
-                    {syncing ? '正在同步…' : '立即同步到 Notion'}
+                    {syncing ? '正在同步…' : '立即同步（拉取 + 推送）'}
                   </button>
                   <button
                     type="button"
@@ -278,7 +305,7 @@ export function SettingsPage() {
             </h2>
             <p>
               笔记保存在当前设备的 IndexedDB 中，离线可用；清除站点数据或卸载应用会丢失本机数据。Notion
-              同步只上传追加的历史记录，不包含设备上的其他信息。
+              同步只上传追加的历史记录并在同步时拉取合并到本机，不包含设备上的其他信息。
             </p>
           </section>
 

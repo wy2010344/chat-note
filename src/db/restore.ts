@@ -22,6 +22,8 @@ export type NormalizedRemoteRow = {
   content: CommentContent
   deleted?: boolean | string
   deviceId: string
+  /** 原始行签名：本机与远程都可用同一算法计算，用于增量合并时幂等去重 */
+  remoteKey: string
 }
 
 function coerceDate(value: unknown): Date {
@@ -30,6 +32,36 @@ function coerceDate(value: unknown): Date {
   }
   const date = new Date(value as string | number)
   return Number.isNaN(date.getTime()) ? new Date(0) : date
+}
+
+/**
+ * 计算一条历史记录在远程同步库中的稳定签名。
+ * 本机新建的行按自身字段计算，从远程合并进来的行直接保留原始签名（remoteKey），
+ * 两者可以放在同一个集合里比较，从而保证重复拉取不会产生重复数据。
+ */
+export function buildRowSignature(row: {
+  id: number
+  commentId: number
+  beforeId: number
+  createTime: Date
+  content: CommentContent
+  deleted?: boolean | string
+  deviceId: string
+}): string {
+  const content = row.content
+  return JSON.stringify([
+    row.id,
+    row.commentId,
+    row.beforeId,
+    row.createTime.toISOString(),
+    content.content,
+    content.tags,
+    content.referCommentIds,
+    content.step ?? '',
+    content.stepReason ?? '',
+    row.deleted ?? null,
+    row.deviceId,
+  ])
 }
 
 /**
@@ -83,19 +115,19 @@ export function normalizeRemoteRows(rawRows: readonly unknown[]): NormalizedRemo
           : true
     const createTime = coerceDate(row.createTime)
     const deviceId = typeof row.deviceId === 'string' && row.deviceId ? row.deviceId : 'legacy'
-    const signature = JSON.stringify([
+    const remoteKey = buildRowSignature({
       id,
       commentId,
       beforeId,
-      createTime.toISOString(),
+      createTime,
       content,
-      deleted ?? null,
+      ...(deleted !== undefined ? { deleted } : {}),
       deviceId,
-    ])
-    if (seen.has(signature)) {
+    })
+    if (seen.has(remoteKey)) {
       continue
     }
-    seen.add(signature)
+    seen.add(remoteKey)
     rows.push({
       id,
       commentId,
@@ -104,6 +136,7 @@ export function normalizeRemoteRows(rawRows: readonly unknown[]): NormalizedRemo
       content,
       ...(deleted !== undefined ? { deleted } : {}),
       deviceId,
+      remoteKey,
     })
   }
   return rows.sort((a, b) => a.id - b.id)
@@ -246,6 +279,11 @@ function rebuildFromChains(chains: readonly Chain[]): Comment[] {
         beforeId: index === 0 ? -1 : item.newIds[index - 1],
         ...(row.deleted !== undefined ? { deleted: row.deleted } : {}),
         deviceId: row.deviceId,
+        // 重新编号后的行来自远程：标记为 imported 避免再次推送，并保留原始签名/编号方便后续增量衔接
+        imported: true,
+        remoteKey: row.remoteKey,
+        originId: row.id,
+        originCommentId: row.commentId,
       })
     })
   }
@@ -277,4 +315,253 @@ export async function replaceLocalWithComments(
     rows: rows.length,
     maxRowId: rows.reduce((max, row) => Math.max(max, row.id), 0),
   }
+}
+
+export type MergeResult = {
+  /** 本次合并新增的历史记录行数 */
+  addedRows: number
+  /** 本次合并新建的笔记数量 */
+  addedNotes: number
+}
+
+type Anchor = {
+  localRowId: number
+  localCommentId: number
+  time: number
+}
+
+function originIdentity(row: Comment): { id: number; commentId: number } {
+  return {
+    id: row.originId ?? row.id,
+    commentId: row.originCommentId ?? row.commentId,
+  }
+}
+
+function anchorKey(deviceId: string, id: number, commentId: number): string {
+  return `${deviceId}|${id}|${commentId}`
+}
+
+/**
+ * 增量合并来自 Notion 的远程历史记录到本机：
+ * - 只追加本机没有的行（按远程原始签名去重，可重复调用且幂等）
+ * - 已存在的本机笔记不会被覆盖；远程新版本按 beforeId 链追加到对应笔记的历史末尾并更新快照
+ * - 不同设备的自增 id 冲突时，按 deviceId + 原始 id + 原始 commentId 定位链，互不干扰
+ * - 合并进来的行分配本机新的连续 id 并标记 imported，不会再次被推送回 Notion
+ */
+export async function mergeRemoteComments(
+  rawRows: readonly unknown[],
+): Promise<MergeResult> {
+  const normalized = normalizeRemoteRows(rawRows)
+  if (!normalized.length) {
+    return { addedRows: 0, addedNotes: 0 }
+  }
+  const sorted = [...normalized].sort(
+    (a, b) =>
+      a.createTime.getTime() - b.createTime.getTime() ||
+      a.id - b.id ||
+      a.deviceId.localeCompare(b.deviceId),
+  )
+
+  return db.transaction('rw', db.comments, db.currentComments, async () => {
+    const existingRows = await db.comments.toArray()
+    const existingSnapshots = await db.currentComments.toArray()
+    const snapshots = new Map<number, CurrentComment>()
+    for (const snapshot of existingSnapshots) {
+      snapshots.set(snapshot.commentId, snapshot)
+    }
+
+    const knownSigs = new Set<string>()
+    const anchors = new Map<string, Anchor[]>()
+    const refCandidates = new Map<string, Array<{ localCommentId: number; rootTime: number }>>()
+
+    const registerAnchor = (
+      deviceId: string,
+      id: number,
+      commentId: number,
+      anchor: Anchor,
+    ): void => {
+      const key = anchorKey(deviceId, id, commentId)
+      const list = anchors.get(key)
+      if (list) {
+        list.push(anchor)
+      } else {
+        anchors.set(key, [anchor])
+      }
+    }
+
+    const registerRef = (
+      deviceId: string,
+      originCommentId: number,
+      localCommentId: number,
+      fallbackTime: number,
+    ): void => {
+      const key = `${deviceId}|${originCommentId}`
+      const list = refCandidates.get(key) ?? []
+      if (!list.some((item) => item.localCommentId === localCommentId)) {
+        const snapshot = snapshots.get(localCommentId)
+        list.push({
+          localCommentId,
+          rootTime: snapshot?.createTime.getTime() ?? fallbackTime,
+        })
+        refCandidates.set(key, list)
+      }
+    }
+
+    const resolveRefs = (
+      deviceId: string,
+      refs: readonly number[],
+      time: number,
+    ): number[] => {
+      const resolved: number[] = []
+      for (const ref of refs) {
+        const list = refCandidates.get(`${deviceId}|${ref}`)
+        if (!list?.length) {
+          continue
+        }
+        let best = list[0]
+        for (const item of list) {
+          if (item.rootTime <= time && item.rootTime >= best.rootTime) {
+            best = item
+          }
+        }
+        if (!resolved.includes(best.localCommentId)) {
+          resolved.push(best.localCommentId)
+        }
+      }
+      return resolved
+    }
+
+    let maxId = 0
+    for (const row of existingRows) {
+      maxId = Math.max(maxId, row.id)
+      const sig = row.remoteKey ?? buildRowSignature(row)
+      knownSigs.add(sig)
+      const origin = originIdentity(row)
+      registerAnchor(row.deviceId, origin.id, origin.commentId, {
+        localRowId: row.id,
+        localCommentId: row.commentId,
+        time: row.createTime.getTime(),
+      })
+      registerRef(row.deviceId, origin.commentId, row.commentId, row.createTime.getTime())
+    }
+
+    let nextId = maxId + 1
+    const pendingRows: Comment[] = []
+    const changedSnapshotIds = new Set<number>()
+    let addedNotes = 0
+
+    for (const remote of sorted) {
+      if (knownSigs.has(remote.remoteKey)) {
+        continue
+      }
+      const remoteTime = remote.createTime.getTime()
+      let anchor: Anchor | undefined
+      if (remote.beforeId !== -1) {
+        const candidates = anchors.get(
+          anchorKey(remote.deviceId, remote.beforeId, remote.commentId),
+        )
+        if (candidates) {
+          for (const candidate of candidates) {
+            if (candidate.time > remoteTime) {
+              continue
+            }
+            if (
+              !anchor ||
+              candidate.time > anchor.time ||
+              (candidate.time === anchor.time && candidate.localRowId > anchor.localRowId)
+            ) {
+              anchor = candidate
+            }
+          }
+        }
+      }
+
+      const content: CommentContent = {
+        ...remote.content,
+        referCommentIds: resolveRefs(
+          remote.deviceId,
+          remote.content.referCommentIds,
+          remoteTime,
+        ),
+      }
+      const rowId = nextId++
+      const retainDeleted = (current?: CurrentComment): Pick<Comment, 'deleted'> => {
+        if (remote.deleted !== undefined) {
+          return { deleted: remote.deleted }
+        }
+        if (current?.deleted !== undefined) {
+          return { deleted: current.deleted }
+        }
+        return {}
+      }
+
+      let commentId: number
+      let beforeId: number
+      const currentSnapshot = anchor ? snapshots.get(anchor.localCommentId) : undefined
+      if (anchor) {
+        commentId = anchor.localCommentId
+        beforeId = anchor.localRowId
+        if (!currentSnapshot || remoteTime >= currentSnapshot.updateTime.getTime()) {
+          snapshots.set(commentId, {
+            id: commentId,
+            commentId,
+            content,
+            beforeId: rowId,
+            createTime: currentSnapshot?.createTime ?? remote.createTime,
+            updateTime: remote.createTime,
+            ...retainDeleted(currentSnapshot),
+            deviceId: remote.deviceId,
+          })
+          changedSnapshotIds.add(commentId)
+        }
+      } else {
+        commentId = rowId
+        beforeId = -1
+        addedNotes++
+        snapshots.set(commentId, {
+          id: commentId,
+          commentId,
+          content,
+          beforeId: rowId,
+          createTime: remote.createTime,
+          updateTime: remote.createTime,
+          ...retainDeleted(),
+          deviceId: remote.deviceId,
+        })
+        changedSnapshotIds.add(commentId)
+      }
+
+      pendingRows.push({
+        id: rowId,
+        commentId,
+        content,
+        createTime: remote.createTime,
+        beforeId,
+        ...retainDeleted(currentSnapshot),
+        deviceId: remote.deviceId,
+        imported: true,
+        remoteKey: remote.remoteKey,
+        originId: remote.id,
+        originCommentId: remote.commentId,
+      })
+      knownSigs.add(remote.remoteKey)
+      registerAnchor(remote.deviceId, remote.id, remote.commentId, {
+        localRowId: rowId,
+        localCommentId: commentId,
+        time: remoteTime,
+      })
+      registerRef(remote.deviceId, remote.commentId, commentId, remoteTime)
+    }
+
+    if (pendingRows.length) {
+      await db.comments.bulkAdd(pendingRows)
+    }
+    if (changedSnapshotIds.size) {
+      const changed = [...changedSnapshotIds]
+        .map((id) => snapshots.get(id))
+        .filter((item): item is CurrentComment => item !== undefined)
+      await db.currentComments.bulkPut(changed)
+    }
+    return { addedRows: pendingRows.length, addedNotes }
+  })
 }

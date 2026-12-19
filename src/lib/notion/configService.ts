@@ -19,6 +19,16 @@ export type SyncTable = {
   properties: Record<string, unknown>
 }
 
+/** Notion 同步子库中的一条批次记录 */
+export type RemoteBatch = {
+  pageId: string
+  rows: any[]
+  fromId?: number
+  toId?: number
+  createTime?: number
+  deviceId?: string
+}
+
 export type MergeType<T> = {
   getIdLargerThan(n: number): Promise<T[]>
   getId(n: T): number
@@ -218,15 +228,15 @@ export class NotionConfigService {
   }
 
   /**
-   * 拉取 Notion 同步子库中的全部历史记录（只读，不修改 lastSyncId）。
-   * 按 toId 升序读取所有批次，再按行 id 去重（重复同步的批次可能包含相同的行）。
+   * 拉取 Notion 同步子库中的全部批次（只读，不修改 lastSyncId）。
+   * 每个批次保留 Notion 页面 id，用于增量拉取时跳过已经合并过的批次。
    */
-  async fetchRemoteRecords(): Promise<any[]> {
+  async fetchRemoteBatches(): Promise<RemoteBatch[]> {
     if (typeof navigator !== 'undefined' && !navigator.onLine) {
       throw new Error('当前离线，无法从 Notion 拉取数据')
     }
     const info = await this.getConfig()
-    const rows: any[] = []
+    const batches: RemoteBatch[] = []
     let cursor: string | undefined
     for (;;) {
       const resp = (await this.client.databases.query({
@@ -240,27 +250,53 @@ export class NotionConfigService {
         ...(cursor ? { start_cursor: cursor } : {}),
       } as any)) as any
       for (const result of resp.results ?? []) {
-        const raw = notionReadRichText(result.properties?.content)
+        const pageId = typeof result?.id === 'string' && result.id ? result.id : undefined
+        if (!pageId) {
+          continue
+        }
+        const rawContent = result?.properties?.content
+        const raw = rawContent ? notionReadRichText(rawContent) : ''
         if (!raw) {
           continue
         }
-        const parsed = SuperJSON.parse(raw)
-        if (Array.isArray(parsed)) {
-          rows.push(...parsed)
+        let parsed: unknown
+        try {
+          parsed = SuperJSON.parse(raw)
+        } catch {
+          continue
         }
+        if (!Array.isArray(parsed)) {
+          continue
+        }
+        const fromId = Number(result.properties?.fromId?.number)
+        const toId = Number(result.properties?.toId?.number)
+        const createTime = Number(result.properties?.createTime?.number)
+        batches.push({
+          pageId,
+          rows: parsed,
+          ...(Number.isFinite(fromId) ? { fromId } : {}),
+          ...(Number.isFinite(toId) ? { toId } : {}),
+          ...(Number.isFinite(createTime) ? { createTime } : {}),
+          deviceId: result.properties?.deviceId
+            ? notionReadRichText(result.properties.deviceId)
+            : '',
+        })
       }
       if (!resp.has_more || !resp.next_cursor) {
         break
       }
       cursor = resp.next_cursor
     }
-    const byId = new Map<number, any>()
-    for (const row of rows) {
-      if (row && typeof row.id === 'number' && Number.isFinite(row.id)) {
-        byId.set(row.id, row)
-      }
-    }
-    return [...byId.values()].sort((a, b) => a.id - b.id)
+    return batches
+  }
+
+  /**
+   * 拉取全部远程历史记录（不做按 id 去重：
+   * 不同设备从 1 开始自增会出现相同 id 的不同记录，去重交给完整的行签名逻辑处理）。
+   */
+  async fetchRemoteRecords(): Promise<any[]> {
+    const batches = await this.fetchRemoteBatches()
+    return batches.flatMap((batch) => batch.rows)
   }
 
   /** 从 Notion 拉取历史记录（保留原方法，供后续恢复数据使用） */

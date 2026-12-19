@@ -24,15 +24,23 @@ function normalizeContent(
 }
 
 /**
+ * 历史记录按时间排序（时间相同再按 id）。
+ * 增量合并远程记录时会给较早的远程版本分配更大的本机 id，因此不能只按 id 判断新旧。
+ */
+function compareChronology(a: Comment, b: Comment): number {
+  return a.createTime.getTime() - b.createTime.getTime() || a.id - b.id
+}
+
+/**
  * 取某条笔记最新的一条历史记录。
  * 旧实现使用 tableComments.get(commentId) 取到的是「第一条」历史记录而不是最新版本，
- * 导致部分更新丢失后续字段、beforeId 链断裂，这里修正为按 id 取最大。
+ * 导致部分更新丢失后续字段、beforeId 链断裂，这里修正为按时间/ id 取最新。
  */
 async function getLatestHistoryRow(commentId: number): Promise<Comment | undefined> {
   const rows = await db.comments.where('commentId').equals(commentId).toArray()
   let latest: Comment | undefined
   for (const row of rows) {
-    if (!latest || row.id > latest.id) {
+    if (!latest || compareChronology(row, latest) > 0) {
       latest = row
     }
   }
@@ -52,15 +60,22 @@ export async function getAllCurrent(): Promise<CurrentComment[]> {
   return sortCurrentComments(rows)
 }
 
-/** 增量同步使用：获取 id 大于 n 的全部历史记录（按 id 升序） */
-export function getIdLargerThan(n: number): Promise<Comment[]> {
-  return db.comments.where('id').above(n).sortBy('id')
+/**
+ * 增量同步使用：获取 id 大于 n 的历史记录（按 id 升序）。
+ * 从 Notion 拉取合并进来的行（imported）不回推，避免多设备之间来回搬运。
+ */
+export async function getIdLargerThan(n: number): Promise<Comment[]> {
+  const rows = await db.comments.where('id').above(n).sortBy('id')
+  return rows.filter((row) => !row.imported)
 }
 
-/** 某条笔记的完整历史，按 id 倒序（最新在前） */
+/** 某条笔记的完整历史，按时间倒序（最新在前；时间相同再按 id） */
 export async function getHistory(commentId: number): Promise<Comment[]> {
   const rows = await db.comments.where('commentId').equals(commentId).toArray()
-  return rows.sort((a, b) => b.id - a.id)
+  return rows.sort(
+    (a, b) =>
+      b.createTime.getTime() - a.createTime.getTime() || b.id - a.id,
+  )
 }
 
 /**
