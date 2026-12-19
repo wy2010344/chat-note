@@ -1,0 +1,162 @@
+import { beforeEach, describe, expect, it, vi } from 'vitest'
+import SuperJSON from 'superjson'
+import type { Client } from '@notionhq/client'
+import { NotionConfigService, type SyncTable } from './configService'
+
+const DEVICE_ID = 'abcd1234-0000-4000-8000-000000000001'
+const CONFIG_KEY = 'comments_notion'
+
+type Row = { id: number; content: string }
+
+function createFakeClient(overrides: Partial<Record<'query' | 'dbCreate' | 'dbUpdate' | 'pageCreate' | 'pageUpdate', any>> = {}) {
+  const pagesCreate = vi.fn(async (args: any) => {
+    if (args.parent?.database_id === 'config-db') {
+      return { id: 'config-page' }
+    }
+    return { id: 'batch-page' }
+  })
+  const pagesUpdate = vi.fn(async (_args: any) => ({}))
+  const dbCreate = vi.fn(async (_args: any) => ({
+    id: 'sync-db',
+    properties: {
+      title: { id: 'title' },
+      content: { id: 'content' },
+      fromId: { id: 'fromId' },
+      toId: { id: 'toId' },
+      createTime: { id: 'createTime' },
+      deviceId: { id: 'deviceId' },
+    },
+  }))
+  const dbUpdate = vi.fn(async (_args: any) => ({}))
+  const query = vi.fn(async (_args: any) => ({ results: [] as any[] }))
+  const client = {
+    databases: {
+      query: overrides.query ?? query,
+      create: overrides.dbCreate ?? dbCreate,
+      update: overrides.dbUpdate ?? dbUpdate,
+    },
+    pages: {
+      create: overrides.pageCreate ?? pagesCreate,
+      update: overrides.pageUpdate ?? pagesUpdate,
+    },
+  }
+  return { client: client as unknown as Client, dbCreate, dbUpdate, pagesCreate, pagesUpdate, query }
+}
+
+function readRichText(richText: any[]): string {
+  return richText.map((item: any) => item.text.content).join('')
+}
+
+function createMerge(rows: Row[]) {
+  return {
+    getId: (row: Row) => row.id,
+    getIdLargerThan: async (id: number) => rows.filter((row) => row.id > id),
+  }
+}
+
+beforeEach(() => {
+  localStorage.clear()
+  localStorage.setItem('chat-note:device-id', DEVICE_ID)
+})
+
+describe('Notion 同步服务（保持原逻辑 + 设备 ID 追踪）', () => {
+  it('首次同步创建配置与子库，并写入带设备 ID 的批次记录', async () => {
+    const fake = createFakeClient()
+    const rows: Row[] = [
+      { id: 1, content: 'a' },
+      { id: 2, content: 'b' },
+    ]
+    const service = new NotionConfigService(CONFIG_KEY, createMerge(rows), fake.client)
+
+    expect(await service.syncToRemote()).toBe(true)
+
+    // 配置流程：查询主库 -> 建配置页 -> 建同步子库 -> 回写配置值
+    expect(fake.query).toHaveBeenCalledTimes(1)
+    expect(fake.dbCreate).toHaveBeenCalledTimes(1)
+    const dbCreateArgs = fake.dbCreate.mock.calls[0][0] as any
+    expect(dbCreateArgs.properties.deviceId).toEqual({ rich_text: {} })
+    expect(fake.pagesUpdate).toHaveBeenCalledTimes(1)
+
+    // 批次写入：标题含短设备 ID，deviceId 字段为完整设备 ID，内容为 SuperJSON 原始行数组
+    const batchArgs = fake.pagesCreate.mock.calls[1][0] as any
+    expect(batchArgs.parent).toEqual({ type: 'database_id', database_id: 'sync-db' })
+    expect(batchArgs.properties.deviceId.rich_text[0].text.content).toBe(DEVICE_ID)
+    expect(batchArgs.properties.title.title[0].text.content).toContain('[abcd12]')
+    expect(batchArgs.properties.fromId.number).toBe(1)
+    expect(batchArgs.properties.toId.number).toBe(2)
+    const parsed = SuperJSON.parse<Row[]>(readRichText(batchArgs.properties.content.rich_text))
+    expect(parsed).toEqual(rows)
+    expect(localStorage.getItem('comments_notion_lastSyncId')).toBe('2')
+
+    // 没有新增记录时不重复写入
+    expect(await service.syncToRemote()).toBe(false)
+    expect(fake.pagesCreate).toHaveBeenCalledTimes(2)
+
+    // 新增记录后只同步增量
+    rows.push({ id: 3, content: 'c' })
+    expect(await service.syncToRemote()).toBe(true)
+    const nextBatch = fake.pagesCreate.mock.calls[2][0] as any
+    expect(nextBatch.properties.fromId.number).toBe(3)
+    expect(nextBatch.properties.toId.number).toBe(3)
+    expect(localStorage.getItem('comments_notion_lastSyncId')).toBe('3')
+  })
+
+  it('旧配置库缺少 deviceId 字段时自动补字段后再写入', async () => {
+    const oldTable: SyncTable = {
+      notionDBId: 'legacy-db',
+      properties: {
+        title: { id: 'title' },
+        content: { id: 'content' },
+        fromId: { id: 'fromId' },
+        toId: { id: 'toId' },
+        createTime: { id: 'createTime' },
+      },
+    }
+    localStorage.setItem(CONFIG_KEY, SuperJSON.stringify(oldTable))
+    const fake = createFakeClient()
+    const service = new NotionConfigService(CONFIG_KEY, createMerge([{ id: 5, content: 'x' }]), fake.client)
+
+    expect(await service.syncToRemote()).toBe(true)
+
+    expect(fake.dbUpdate).toHaveBeenCalledTimes(1)
+    expect(fake.dbUpdate.mock.calls[0][0]).toEqual({
+      database_id: 'legacy-db',
+      properties: { deviceId: { rich_text: {} } },
+    })
+    const batchArgs = fake.pagesCreate.mock.calls[0][0] as any
+    expect(batchArgs.parent).toEqual({ type: 'database_id', database_id: 'legacy-db' })
+    expect(batchArgs.properties.deviceId.rich_text[0].text.content).toBe(DEVICE_ID)
+    const cached = SuperJSON.parse<SyncTable>(localStorage.getItem(CONFIG_KEY)!)
+    expect('deviceId' in cached.properties).toBe(true)
+
+    // 已补过字段后不再重复调用 databases.update
+    localStorage.removeItem('comments_notion_lastSyncId')
+    expect(await service.syncToRemote()).toBe(true)
+    expect(fake.dbUpdate).toHaveBeenCalledTimes(1)
+  })
+
+  it('配置加载失败后下一次同步可以重试（不缓存 rejected Promise）', async () => {
+    const query = vi
+      .fn()
+      .mockRejectedValueOnce(new Error('proxy down'))
+      .mockResolvedValueOnce({ results: [] })
+    const fake = createFakeClient({ query })
+    const service = new NotionConfigService(CONFIG_KEY, createMerge([{ id: 1, content: 'a' }]), fake.client)
+
+    await expect(service.syncToRemote()).rejects.toThrow('proxy down')
+    expect(await service.syncToRemote()).toBe(true)
+    expect(query).toHaveBeenCalledTimes(2)
+  })
+
+  it('离线时直接返回 false，不发起请求', async () => {
+    const fake = createFakeClient()
+    const service = new NotionConfigService(CONFIG_KEY, createMerge([{ id: 1, content: 'a' }]), fake.client)
+    const spy = vi.spyOn(navigator, 'onLine', 'get').mockReturnValue(false)
+    try {
+      expect(await service.syncToRemote()).toBe(false)
+      expect(fake.query).not.toHaveBeenCalled()
+    } finally {
+      spy.mockRestore()
+    }
+  })
+})
