@@ -1,4 +1,5 @@
 import { db, type Comment, type CommentContent, type CurrentComment } from './db'
+import { createUid, isValidUid, resolveLocalIdentities } from './identity'
 import { getDeviceId } from '~/lib/deviceId'
 
 export type SaveCommentInput = Partial<CommentContent>
@@ -32,11 +33,15 @@ function compareChronology(a: Comment, b: Comment): number {
 }
 
 /**
- * 取某条笔记最新的一条历史记录。
+ * 取某条笔记最新的一条历史记录，并解析这篇笔记的稳定身份。
  * 旧实现使用 tableComments.get(commentId) 取到的是「第一条」历史记录而不是最新版本，
  * 导致部分更新丢失后续字段、beforeId 链断裂，这里修正为按时间/ id 取最新。
+ * 旧版本数据没有 uid 字段时按确定性算法推导，保证多设备对同一份旧数据得到相同身份。
  */
-async function getLatestHistoryRow(commentId: number): Promise<Comment | undefined> {
+async function resolveVersionBase(
+  commentId: number,
+  current: CurrentComment,
+): Promise<{ latest?: Comment; noteUid: string; prevRowUid?: string }> {
   const rows = await db.comments.where('commentId').equals(commentId).toArray()
   let latest: Comment | undefined
   for (const row of rows) {
@@ -44,7 +49,18 @@ async function getLatestHistoryRow(commentId: number): Promise<Comment | undefin
       latest = row
     }
   }
-  return latest
+  const identity = latest ? resolveLocalIdentities(rows).byRowId.get(latest.id) : undefined
+  const noteUid =
+    identity?.noteUid ??
+    (isValidUid(current.noteUid) ? current.noteUid : undefined) ??
+    createUid()
+  const prevRowUid =
+    identity?.rowUid ?? (isValidUid(current.rowUid) ? current.rowUid : undefined)
+  return {
+    ...(latest ? { latest } : {}),
+    noteUid,
+    ...(prevRowUid ? { prevRowUid } : {}),
+  }
 }
 
 /** 当前快照按最近修改时间倒序排列 */
@@ -65,8 +81,24 @@ export async function getAllCurrent(): Promise<CurrentComment[]> {
  * 从 Notion 拉取合并进来的行（imported）不回推，避免多设备之间来回搬运。
  */
 export async function getIdLargerThan(n: number): Promise<Comment[]> {
-  const rows = await db.comments.where('id').above(n).sortBy('id')
-  return rows.filter((row) => !row.imported)
+  // 读取全表以解析版本链（旧数据可能缺少 uid 字段），推送时补全稳定身份字段
+  const all = await db.comments.toArray()
+  const identities = resolveLocalIdentities(all)
+  return all
+    .filter((row) => row.id > n && !row.imported)
+    .sort((a, b) => a.id - b.id)
+    .map((row) => {
+      const identity = identities.byRowId.get(row.id)
+      if (!identity) {
+        return row
+      }
+      return {
+        ...row,
+        noteUid: identity.noteUid,
+        rowUid: identity.rowUid,
+        ...(identity.prevUid ? { prevUid: identity.prevUid } : {}),
+      }
+    })
 }
 
 /** 某条笔记的完整历史，按时间倒序（最新在前；时间相同再按 id） */
@@ -88,6 +120,8 @@ export async function saveComment(
 ): Promise<CurrentComment> {
   const now = new Date()
   const content = normalizeContent(input)
+  const noteUid = createUid()
+  const rowUid = createUid()
   return db.transaction('rw', db.comments, db.currentComments, async () => {
     const id = await db.comments.add({
       commentId: -1,
@@ -95,6 +129,8 @@ export async function saveComment(
       beforeId: -1,
       createTime: now,
       deviceId,
+      noteUid,
+      rowUid,
     })
     await db.comments.update(id, { commentId: id })
     const current: CurrentComment = {
@@ -105,6 +141,8 @@ export async function saveComment(
       createTime: now,
       updateTime: now,
       deviceId,
+      noteUid,
+      rowUid,
     }
     await db.currentComments.add(current)
     return current
@@ -125,16 +163,21 @@ export async function updateComment(
     if (!current) {
       return undefined
     }
-    const latest = await getLatestHistoryRow(commentId)
+    const baseVersion = await resolveVersionBase(commentId, current)
+    const latest = baseVersion.latest
     const base = latest?.content ?? current.content
     const now = new Date()
     const content = normalizeContent(patch, base)
+    const rowUid = createUid()
     const historyId = await db.comments.add({
       commentId,
       content,
       beforeId: latest?.id ?? current.beforeId,
       createTime: now,
       deviceId,
+      noteUid: baseVersion.noteUid,
+      rowUid,
+      ...(baseVersion.prevRowUid ? { prevUid: baseVersion.prevRowUid } : {}),
       ...(current.deleted ? { deleted: current.deleted } : {}),
     })
     const updated: CurrentComment = {
@@ -143,6 +186,8 @@ export async function updateComment(
       beforeId: historyId,
       updateTime: now,
       deviceId,
+      noteUid: baseVersion.noteUid,
+      rowUid,
     }
     await db.currentComments.put(updated)
     return updated
@@ -162,9 +207,11 @@ export async function deleteComment(
     if (!current) {
       return undefined
     }
-    const latest = await getLatestHistoryRow(commentId)
+    const baseVersion = await resolveVersionBase(commentId, current)
+    const latest = baseVersion.latest
     const now = new Date()
     const content = latest?.content ?? current.content
+    const rowUid = createUid()
     const historyId = await db.comments.add({
       commentId,
       content,
@@ -172,6 +219,9 @@ export async function deleteComment(
       createTime: now,
       deleted: reason,
       deviceId,
+      noteUid: baseVersion.noteUid,
+      rowUid,
+      ...(baseVersion.prevRowUid ? { prevUid: baseVersion.prevRowUid } : {}),
     })
     const updated: CurrentComment = {
       ...current,
@@ -180,6 +230,8 @@ export async function deleteComment(
       updateTime: now,
       deleted: reason,
       deviceId,
+      noteUid: baseVersion.noteUid,
+      rowUid,
     }
     await db.currentComments.put(updated)
     return updated

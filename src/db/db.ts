@@ -25,6 +25,12 @@ export type Comment = Readonly<{
   /** 远程原始行 id / commentId（本机重新编号后仍保留，用于衔接后续远程版本） */
   originId?: number
   originCommentId?: number
+  /** 跨设备稳定的笔记标识（同一篇笔记在所有设备上一致） */
+  noteUid?: string
+  /** 本条历史行的全局唯一标识 */
+  rowUid?: string
+  /** 上一条历史行的 rowUid（用于跨设备衔接版本链，根行为空） */
+  prevUid?: string
 }>
 
 /** 当前生效的快照 */
@@ -38,6 +44,10 @@ export type CurrentComment = Readonly<{
   deleted?: boolean | string
   /** 最后一次修改该笔记的设备 / 安装 ID */
   deviceId: string
+  /** 笔记的跨设备稳定标识 */
+  noteUid?: string
+  /** 最新一条历史行的全局唯一标识 */
+  rowUid?: string
 }>
 
 export class ChatNoteDB extends Dexie {
