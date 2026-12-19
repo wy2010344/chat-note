@@ -217,6 +217,52 @@ export class NotionConfigService {
     localStorage.setItem(this.lastSyncIdKey, toId + '')
   }
 
+  /**
+   * 拉取 Notion 同步子库中的全部历史记录（只读，不修改 lastSyncId）。
+   * 按 toId 升序读取所有批次，再按行 id 去重（重复同步的批次可能包含相同的行）。
+   */
+  async fetchRemoteRecords(): Promise<any[]> {
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      throw new Error('当前离线，无法从 Notion 拉取数据')
+    }
+    const info = await this.getConfig()
+    const rows: any[] = []
+    let cursor: string | undefined
+    for (;;) {
+      const resp = (await this.client.databases.query({
+        database_id: info.notionDBId,
+        sorts: [{ property: 'toId', direction: 'ascending' }],
+        filter: {
+          number: { greater_than: 0 },
+          property: 'toId',
+        },
+        page_size: PAGE_SIZE,
+        ...(cursor ? { start_cursor: cursor } : {}),
+      } as any)) as any
+      for (const result of resp.results ?? []) {
+        const raw = notionReadRichText(result.properties?.content)
+        if (!raw) {
+          continue
+        }
+        const parsed = SuperJSON.parse(raw)
+        if (Array.isArray(parsed)) {
+          rows.push(...parsed)
+        }
+      }
+      if (!resp.has_more || !resp.next_cursor) {
+        break
+      }
+      cursor = resp.next_cursor
+    }
+    const byId = new Map<number, any>()
+    for (const row of rows) {
+      if (row && typeof row.id === 'number' && Number.isFinite(row.id)) {
+        byId.set(row.id, row)
+      }
+    }
+    return [...byId.values()].sort((a, b) => a.id - b.id)
+  }
+
   /** 从 Notion 拉取历史记录（保留原方法，供后续恢复数据使用） */
   async getRecord(
     callback: (list: any[]) => Promise<any>,
@@ -236,11 +282,11 @@ export class NotionConfigService {
       return SuperJSON.parse(notionReadRichText(result.properties.content))
     })
     await callback(out)
-    const lastId = this.merge.getId(out.at(-1))
+    const lastId = out.length ? this.merge.getId(out.at(-1)) : undefined
     if (lastId) {
       localStorage.setItem(this.lastSyncIdKey, lastId + '')
     }
-    if (resp.results.length === PAGE_SIZE) {
+    if (resp.results.length === PAGE_SIZE && lastId) {
       return this.getRecord(callback, lastId)
     }
   }

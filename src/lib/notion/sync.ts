@@ -1,5 +1,7 @@
 import { getIdLargerThan } from '~/db/comments'
+import { reloadComments } from '~/db/commentStore'
 import type { Comment } from '~/db/db'
+import { replaceLocalWithComments } from '~/db/restore'
 import { NotionConfigService } from './configService'
 
 export const commentsNotion = new NotionConfigService('comments_notion', {
@@ -122,6 +124,42 @@ export function syncNow(): Promise<boolean> {
     })
   }
   return syncing
+}
+
+/**
+ * 从 Notion 同步子库拉取全部历史记录并恢复本机数据（覆盖本机现有笔记）。
+ * 恢复后把同步游标推进到最大行 id，避免把这些来自 Notion 的记录再次推送回去。
+ */
+export async function restoreFromNotion(): Promise<{ notes: number; rows: number }> {
+  if (syncing) {
+    await syncing
+  }
+  setState({
+    ...state,
+    status: 'syncing',
+    error: undefined,
+    lastSyncAt: readTimestamp(SyncTimeKey),
+    lastRecordId: readRecordId(),
+  })
+  try {
+    const rows = await commentsNotion.fetchRemoteRecords()
+    const result = await replaceLocalWithComments(rows)
+    const now = Date.now()
+    localStorage.setItem(commentsNotion.lastSyncIdKey, String(result.maxRowId))
+    localStorage.setItem(SyncTimeKey, String(now))
+    await reloadComments()
+    setState({ status: 'success', lastSyncAt: now, lastRecordId: result.maxRowId })
+    scheduleNextSync(SyncTime)
+    return { notes: result.notes, rows: result.rows }
+  } catch (err: unknown) {
+    setState({
+      status: 'error',
+      error: err instanceof Error ? err.message : String(err),
+      lastSyncAt: readTimestamp(SyncTimeKey),
+      lastRecordId: readRecordId(),
+    })
+    throw err
+  }
 }
 
 /**

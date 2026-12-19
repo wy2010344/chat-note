@@ -7,14 +7,18 @@ import {
   Download,
   Loader2,
   RefreshCw,
+  RotateCcw,
   Smartphone,
 } from 'lucide-react'
+import { ConfirmDialog } from '~/components/ConfirmDialog'
 import { PageHeader } from '~/components/PageHeader'
+import { useCommentStore } from '~/hooks/useComments'
 import { useInstallPrompt } from '~/hooks/useInstallPrompt'
 import { cn } from '~/lib/cn'
 import { getDeviceId, getShortDeviceId } from '~/lib/deviceId'
 import {
   getNotionSyncSnapshot,
+  restoreFromNotion,
   subscribeNotionSync,
   syncNow,
 } from '~/lib/notion/sync'
@@ -23,12 +27,17 @@ import { toast } from '~/lib/toast'
 
 export function SettingsPage() {
   const syncState = useSyncExternalStore(subscribeNotionSync, getNotionSyncSnapshot)
+  const { comments } = useCommentStore()
   const [deviceId] = useState(getDeviceId)
   const shortId = getShortDeviceId(deviceId)
   const [copied, setCopied] = useState(false)
+  const [restoreOpen, setRestoreOpen] = useState(false)
+  const [restoring, setRestoring] = useState(false)
   const { canInstall, installed, isIos, install } = useInstallPrompt()
 
   const syncing = syncState.status === 'syncing'
+  const envMode = import.meta.env.MODE || 'production'
+  const envLabel = envMode === 'development' ? '开发' : '生产'
 
   const copyDeviceId = async () => {
     try {
@@ -57,6 +66,22 @@ export function SettingsPage() {
     const accepted = await install()
     if (accepted) {
       toast('正在安装到桌面', 'success')
+    }
+  }
+
+  const handleRestore = async () => {
+    if (restoring) {
+      return
+    }
+    setRestoring(true)
+    try {
+      const result = await restoreFromNotion()
+      setRestoreOpen(false)
+      toast(`已从 Notion 恢复 ${result.notes} 条笔记（${result.rows} 条历史记录）`, 'success')
+    } catch (err: unknown) {
+      toast(`恢复失败：${err instanceof Error ? err.message : String(err)}`, 'error')
+    } finally {
+      setRestoring(false)
     }
   }
 
@@ -123,6 +148,9 @@ export function SettingsPage() {
                   <h2 className="text-sm font-semibold text-stone-800 dark:text-stone-200">
                     Notion 同步
                   </h2>
+                  <span className="rounded-full bg-stone-100 px-2 py-0.5 font-mono text-[11px] font-medium text-stone-500 dark:bg-stone-800 dark:text-stone-400">
+                    {envMode} · {envLabel}
+                  </span>
                   <span
                     className={cn(
                       'rounded-full px-2 py-0.5 text-[11px] font-medium',
@@ -144,7 +172,8 @@ export function SettingsPage() {
                 </div>
                 <p className="mt-1 text-xs leading-5 text-stone-500 dark:text-stone-400">
                   保持原有逻辑：应用启动时若距上次同步超过 12 小时会自动把新增的历史记录同步到 Notion，同步记录标题与
-                  deviceId 字段都会标明来源设备。
+                  deviceId 字段都会标明来源设备。开发模式（vite dev）连接的是 Notion 中 environment=development
+                  的同步库，与原开发环境一致。
                 </p>
 
                 <dl className="mt-3 grid grid-cols-1 gap-1.5 rounded-xl bg-stone-50 px-3 py-2.5 text-xs sm:grid-cols-2 dark:bg-stone-950/70">
@@ -173,19 +202,34 @@ export function SettingsPage() {
                   </p>
                 )}
 
-                <button
-                  type="button"
-                  disabled={syncing}
-                  onClick={() => void handleSync()}
-                  className="mt-3 inline-flex items-center gap-2 rounded-full bg-orange-600 px-4 py-2 text-sm font-medium text-white shadow-sm shadow-orange-600/20 transition hover:bg-orange-500 active:scale-95 disabled:opacity-60"
-                >
-                  {syncing ? (
-                    <Loader2 className="h-4 w-4 animate-spin" />
-                  ) : (
-                    <RefreshCw className="h-4 w-4" />
-                  )}
-                  {syncing ? '正在同步…' : '立即同步到 Notion'}
-                </button>
+                <div className="mt-3 flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={syncing || restoring}
+                    onClick={() => void handleSync()}
+                    className="inline-flex items-center gap-2 rounded-full bg-orange-600 px-4 py-2 text-sm font-medium text-white shadow-sm shadow-orange-600/20 transition hover:bg-orange-500 active:scale-95 disabled:opacity-60"
+                  >
+                    {syncing ? (
+                      <Loader2 className="h-4 w-4 animate-spin" />
+                    ) : (
+                      <RefreshCw className="h-4 w-4" />
+                    )}
+                    {syncing ? '正在同步…' : '立即同步到 Notion'}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={syncing || restoring}
+                    onClick={() => setRestoreOpen(true)}
+                    className="inline-flex items-center gap-2 rounded-full border border-stone-200 bg-white px-4 py-2 text-sm font-medium text-stone-600 transition hover:border-sky-300 hover:text-sky-700 active:scale-95 disabled:opacity-60 dark:border-stone-700 dark:bg-stone-900 dark:text-stone-300"
+                  >
+                    {restoring ? (
+                      <Loader2 className="h-4 w-4 animate-spin" />
+                    ) : (
+                      <RotateCcw className="h-4 w-4" />
+                    )}
+                    {restoring ? '正在恢复…' : '从 Notion 恢复数据'}
+                  </button>
+                </div>
               </div>
             </div>
           </section>
@@ -243,6 +287,22 @@ export function SettingsPage() {
           </p>
         </div>
       </div>
+
+      {restoreOpen && (
+        <ConfirmDialog
+          title="从 Notion 恢复数据？"
+          description={`将拉取当前环境（${envMode} · ${envLabel}）Notion 同步库里的全部历史记录，并覆盖本机现有的 ${comments.length} 条笔记。若本机有需要保留的数据，请先取消备份。`}
+          confirmText={restoring ? '恢复中…' : '覆盖并恢复'}
+          danger
+          busy={restoring}
+          onConfirm={() => void handleRestore()}
+          onCancel={() => {
+            if (!restoring) {
+              setRestoreOpen(false)
+            }
+          }}
+        />
+      )}
     </div>
   )
 }
