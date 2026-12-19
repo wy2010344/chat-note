@@ -1,6 +1,6 @@
 import { getIdLargerThan } from '~/db/comments'
-import { reloadComments } from '~/db/commentStore'
-import type { Comment } from '~/db/db'
+import { onLocalChange, reloadComments } from '~/db/commentStore'
+import { db, type Comment } from '~/db/db'
 import { mergeRemoteComments, replaceLocalWithComments } from '~/db/restore'
 import { NotionConfigService } from './configService'
 
@@ -13,16 +13,26 @@ export const commentsNotion = new NotionConfigService('comments_notion', {
 
 const SyncTimeKey = 'notion_sync_time'
 const PullTimeKey = 'notion_pull_time'
-const SyncTime = 12 * 60 * 60 * 1000
-/** 已合并过的 Notion 批次页面 id 列表（增量拉取游标） */
+/** 已合并过的 Notion 批次页面 id 列表（本地幂等去重） */
 const AppliedBatchesKey = 'comments_notion_applied_batches'
+/** 服务端增量拉取水位：已拉取到的最大 Notion 页面 created_time（ISO 字符串） */
+const PullWatermarkKey = 'comments_notion_pull_watermark'
+
+/** 应用停留前台时的定期增量同步间隔 */
+const RefreshInterval = 30 * 60 * 1000
+/** 同步失败后的重试间隔（短退避，尽快把未同步数据补上） */
+const RetryInterval = 5 * 60 * 1000
+/** 离线时的检查间隔（联网事件会立即触发，不依赖这个定时器） */
+const OfflineRetryInterval = 5 * 60 * 1000
+/** 本地写入后触发自动同步的防抖时间 */
+const MutationSyncDelay = 1500
 
 export type NotionSyncStatus = 'idle' | 'syncing' | 'success' | 'error'
 
 export type NotionSyncState = {
   status: NotionSyncStatus
   error?: string
-  /** 上次成功完成同步检查的时间 */
+  /** 上次成功完成同步的时间 */
   lastSyncAt?: number
   /** 上次成功拉取检查远程批次的时间 */
   lastPullAt?: number
@@ -79,6 +89,30 @@ function writeAppliedBatches(ids: readonly string[]): void {
   localStorage.setItem(AppliedBatchesKey, JSON.stringify([...new Set(ids)]))
 }
 
+/** 服务端增量拉取水位（Notion 页面 created_time） */
+export function readPullWatermark(): string | undefined {
+  const value = localStorage.getItem(PullWatermarkKey)
+  return value ? value : undefined
+}
+
+function pickLaterIso(
+  current: string | undefined,
+  candidate: string | undefined,
+): string | undefined {
+  if (!candidate) {
+    return current
+  }
+  if (!current) {
+    return candidate
+  }
+  const currentTime = Date.parse(current)
+  const candidateTime = Date.parse(candidate)
+  if (Number.isNaN(currentTime) || Number.isNaN(candidateTime)) {
+    return candidate > current ? candidate : current
+  }
+  return candidateTime >= currentTime ? candidate : current
+}
+
 function createIdleState(): NotionSyncState {
   return {
     status: 'idle',
@@ -109,9 +143,9 @@ export function getNotionSyncSnapshot(): NotionSyncState {
 }
 
 let running: Promise<SyncOutcome> | null = null
-let runningPush = false
 let timer: ReturnType<typeof setTimeout> | undefined
-let onlineListening = false
+let mutationTimer: ReturnType<typeof setTimeout> | undefined
+let triggersReady = false
 
 function scheduleNextSync(delay: number): void {
   if (timer !== undefined) {
@@ -123,20 +157,43 @@ function scheduleNextSync(delay: number): void {
   }, Math.max(0, delay))
 }
 
-/** 按上次推送检查时间安排下一次 12 小时检查（失败或未同步过则延迟一个周期再试，避免死循环） */
-function scheduleFromLastPush(): void {
-  const lastSyncTime = Number(localStorage.getItem(SyncTimeKey) || '0')
-  const elapsed = Date.now() - lastSyncTime
-  if (lastSyncTime > 0 && elapsed < SyncTime) {
-    scheduleNextSync(Math.max(1000, SyncTime - elapsed))
-  } else {
-    scheduleNextSync(SyncTime)
+function scheduleAfterSync(): void {
+  scheduleNextSync(state.status === 'error' ? RetryInterval : RefreshInterval)
+}
+
+/**
+ * 游标自愈：
+ * - 本机笔记库为空但同步游标还在（例如本地数据库被清理/重建）：重置拉取与推送游标，
+ *   让远程记录重新拉回本机，本地后续新建也不会被旧游标挡住
+ * - 推送游标大于本机最大行 id：本机数据库被重建过，重置推送游标，把现有记录重新推送
+ */
+async function repairCursorsIfNeeded(): Promise<void> {
+  const count = await db.comments.count()
+  if (count === 0) {
+    const hasSyncState =
+      readAppliedBatches().length > 0 ||
+      readRecordId() !== undefined ||
+      Boolean(readPullWatermark())
+    if (hasSyncState) {
+      writeAppliedBatches([])
+      localStorage.removeItem(commentsNotion.lastSyncIdKey)
+      localStorage.removeItem(PullWatermarkKey)
+    }
+    return
+  }
+  const lastRow = await db.comments.orderBy('id').last()
+  const pushCursor = readRecordId()
+  if (pushCursor !== undefined && lastRow && pushCursor > lastRow.id) {
+    localStorage.removeItem(commentsNotion.lastSyncIdKey)
   }
 }
 
-async function runSync(push: boolean): Promise<SyncOutcome> {
+function errorMessage(err: unknown): string {
+  return err instanceof Error ? err.message : String(err)
+}
+
+async function runSync(): Promise<SyncOutcome> {
   setState({
-    ...state,
     status: 'syncing',
     error: undefined,
     lastSyncAt: readTimestamp(SyncTimeKey),
@@ -148,14 +205,22 @@ async function runSync(push: boolean): Promise<SyncOutcome> {
     setState(createIdleState())
     return { pushed: false, addedRows: 0, addedNotes: 0, pulledBatches: 0, offline: true }
   }
+  let addedRows = 0
+  let addedNotes = 0
+  let pulledBatches = 0
+  let pushed = false
+  let pullError: unknown
+  let pushError: unknown
+
+  // 1. 服务端增量拉取远程新批次（created_time 水位），按完整行签名幂等合并到本机
   try {
-    // 1. 先拉取远程新增批次并增量合并到本机（只追加，不覆盖本机笔记）
-    const batches = await commentsNotion.fetchRemoteBatches()
+    await repairCursorsIfNeeded()
+    const watermark = readPullWatermark()
+    const batches = await commentsNotion.fetchRemoteBatches(watermark)
     const applied = readAppliedBatches()
     const appliedSet = new Set(applied)
     const fresh = batches.filter((batch) => !appliedSet.has(batch.pageId))
-    let addedRows = 0
-    let addedNotes = 0
+    pulledBatches = fresh.length
     if (fresh.length) {
       const merged = await mergeRemoteComments(fresh.flatMap((batch) => batch.rows))
       addedRows = merged.addedRows
@@ -163,65 +228,72 @@ async function runSync(push: boolean): Promise<SyncOutcome> {
       if (addedRows > 0) {
         await reloadComments()
       }
-      // 记录已合并的批次，下次只拉取新批次
+      // 先记录已合并批次，再推进水位；任何一步崩溃后重试都会因幂等去重而安全
       writeAppliedBatches([...applied, ...fresh.map((batch) => batch.pageId)])
     }
-    localStorage.setItem(PullTimeKey, String(Date.now()))
-
-    // 2. 再把本机新增（非远程合并）的记录推送到 Notion
-    let pushed = false
-    if (push) {
-      pushed = await commentsNotion.syncToRemote()
-      // 推送检查成功即记录时间，保持 12 小时节流
-      localStorage.setItem(SyncTimeKey, String(Date.now()))
+    let nextWatermark = watermark
+    for (const batch of batches) {
+      nextWatermark = pickLaterIso(nextWatermark, batch.createdAt)
     }
-    setState({
-      status: 'success',
-      lastSyncAt: readTimestamp(SyncTimeKey),
-      lastPullAt: readTimestamp(PullTimeKey),
-      lastRecordId: readRecordId(),
-      appliedBatches: readAppliedBatches().length,
-    })
-    return { pushed, addedRows, addedNotes, pulledBatches: fresh.length }
+    if (nextWatermark) {
+      localStorage.setItem(PullWatermarkKey, nextWatermark)
+    }
+    localStorage.setItem(PullTimeKey, String(Date.now()))
   } catch (err: unknown) {
-    // 后台同步失败不打断使用，错误状态交给设置页展示
+    pullError = err
+  }
+
+  // 2. 无论拉取是否成功，都尝试推送本机新增（没有新增时只读本地 IndexedDB，不产生网络请求）
+  // 拉取失败不能阻塞推送，优先保证本机未同步的数据尽快备份到 Notion
+  try {
+    pushed = await commentsNotion.syncToRemote()
+    localStorage.setItem(SyncTimeKey, String(Date.now()))
+  } catch (err: unknown) {
+    pushError = err
+  }
+
+  if (pullError || pushError) {
+    // 后台同步失败不打断使用，错误状态交给设置页展示；游标只会在确认成功后推进，稍后自动重试
+    const message = [
+      pullError ? `拉取失败：${errorMessage(pullError)}` : '',
+      pushError ? `推送失败：${errorMessage(pushError)}` : '',
+    ]
+      .filter(Boolean)
+      .join('；')
     setState({
       status: 'error',
-      error: err instanceof Error ? err.message : String(err),
+      error: message,
       lastSyncAt: readTimestamp(SyncTimeKey),
       lastPullAt: readTimestamp(PullTimeKey),
       lastRecordId: readRecordId(),
       appliedBatches: readAppliedBatches().length,
     })
-    return { pushed: false, addedRows: 0, addedNotes: 0, pulledBatches: 0 }
+    return { pushed, addedRows, addedNotes, pulledBatches }
   }
+
+  setState({
+    status: 'success',
+    lastSyncAt: readTimestamp(SyncTimeKey),
+    lastPullAt: readTimestamp(PullTimeKey),
+    lastRecordId: readRecordId(),
+    appliedBatches: readAppliedBatches().length,
+  })
+  return { pushed, addedRows, addedNotes, pulledBatches }
 }
 
-/**
- * 立即同步（用户手动触发）：先拉取远程新增记录并增量合并，再推送本机新增记录。
- * @param options.push 是否同时推送本机新增记录（默认 true；自动启动同步未到 12 小时时只拉取）
- */
-export function syncNow(options: { push?: boolean } = {}): Promise<SyncOutcome> {
-  const push = options.push ?? true
+/** 立即同步（手动点击 / 后台触发共用）：始终执行增量拉取 + 推送，进行中的请求会复用 */
+export function syncNow(): Promise<SyncOutcome> {
   if (!running) {
-    runningPush = push
-    running = runSync(push).finally(() => {
+    running = runSync().finally(() => {
       running = null
-      runningPush = false
     })
-    return running
   }
-  if (!push || runningPush) {
-    return running
-  }
-  // 正在进行的流程不包含推送：等它完成后补一次带推送的同步
-  return running.then(() => syncNow({ push: true }))
+  return running
 }
 
 /**
  * 从 Notion 同步子库拉取全部历史记录并恢复本机数据（覆盖本机现有笔记）。
- * 恢复后把推送游标推进到最大行 id，避免把这些来自 Notion 的记录再次推送回去；
- * 同时把已拉取的批次记为已合并，避免下次启动重复合并。
+ * 恢复后把推送游标推进到最大行 id，并记录全部批次与拉取水位，后续增量同步不会重复导入。
  */
 export async function restoreFromNotion(): Promise<{ notes: number; rows: number }> {
   if (running) {
@@ -245,6 +317,15 @@ export async function restoreFromNotion(): Promise<{ notes: number; rows: number
     localStorage.setItem(SyncTimeKey, String(now))
     localStorage.setItem(PullTimeKey, String(now))
     writeAppliedBatches(batches.map((batch) => batch.pageId))
+    let watermark: string | undefined
+    for (const batch of batches) {
+      watermark = pickLaterIso(watermark, batch.createdAt)
+    }
+    if (watermark) {
+      localStorage.setItem(PullWatermarkKey, watermark)
+    } else {
+      localStorage.removeItem(PullWatermarkKey)
+    }
     await reloadComments()
     setState({
       status: 'success',
@@ -253,7 +334,6 @@ export async function restoreFromNotion(): Promise<{ notes: number; rows: number
       lastRecordId: readRecordId(),
       appliedBatches: readAppliedBatches().length,
     })
-    scheduleFromLastPush()
     return { notes: result.notes, rows: result.rows }
   } catch (err: unknown) {
     setState({
@@ -268,31 +348,49 @@ export async function restoreFromNotion(): Promise<{ notes: number; rows: number
   }
 }
 
-function ensureOnlineListener(): void {
-  if (onlineListening || typeof window === 'undefined') {
+async function runScheduledSync(): Promise<void> {
+  if (typeof navigator !== 'undefined' && !navigator.onLine) {
+    // 离线时不发请求，等 online 事件或下一个定时器再试
+    scheduleNextSync(OfflineRetryInterval)
     return
   }
-  onlineListening = true
+  await syncNow()
+  scheduleAfterSync()
+}
+
+function ensureBackgroundTriggers(): void {
+  if (triggersReady || typeof window === 'undefined') {
+    return
+  }
+  triggersReady = true
+  // 恢复联网 / PWA 从后台切回前台时立即做一次增量同步
   window.addEventListener('online', () => {
     autoSync()
+  })
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') {
+      autoSync()
+    }
+  })
+  // 本地写入（新建 / 编辑 / 删除 / 恢复版本）后防抖推送，尽量缩短未同步窗口
+  onLocalChange(() => {
+    if (mutationTimer !== undefined) {
+      clearTimeout(mutationTimer)
+    }
+    mutationTimer = setTimeout(() => {
+      mutationTimer = undefined
+      autoSync()
+    }, MutationSyncDelay)
   })
 }
 
 /**
- * 自动同步：
- * - 应用启动 / 恢复联网时：总是先拉取远程新增批次并增量合并到本机
- * - 推送保持原逻辑：距上次推送检查超过 12 小时才推送，并按 12 小时安排下一次检查
+ * 自动增量同步：
+ * - 应用启动、恢复联网、切回前台、本地写入后都会执行「先增量拉取合并，再推送本机新增」
+ * - 推送不再被 12 小时节流：没有本机新增时只读本地数据库，不产生请求
+ * - 成功后 30 分钟再次检查；失败后 5 分钟短退避重试，确保未同步数据尽快补上
  */
 export function autoSync(): void {
-  ensureOnlineListener()
-  if (typeof navigator !== 'undefined' && !navigator.onLine) {
-    // 离线时不发请求，等 online 事件或下一个定时器再试
-    scheduleNextSync(SyncTime)
-    return
-  }
-  const lastSyncTime = Number(localStorage.getItem(SyncTimeKey) || '0')
-  const needPush = Date.now() - lastSyncTime > SyncTime
-  void syncNow({ push: needPush }).then(() => {
-    scheduleFromLastPush()
-  })
+  ensureBackgroundTriggers()
+  void runScheduledSync()
 }

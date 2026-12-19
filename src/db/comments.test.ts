@@ -6,6 +6,7 @@ import {
   deleteComment,
   ensureLoaded,
   getCommentsSnapshot,
+  onLocalChange,
   resetCommentStore,
   updateComment,
 } from './commentStore'
@@ -139,6 +140,23 @@ describe('笔记数据层完整生命周期', () => {
     expect(await deleteComment(999, true, 'device-x')).toBeUndefined()
     expect(await getHistory(999)).toEqual([])
     expect(await getIdLargerThan(-1)).toEqual([])
+  })
+
+  it('本地写入（新建/更新/删除）会通知变更订阅，用于自动增量同步', async () => {
+    const events: string[] = []
+    const unsubscribe = onLocalChange(() => events.push('changed'))
+    try {
+      const created = await createComment({ content: '监听测试' }, 'device-z')
+      await updateComment(created.commentId, { content: '监听测试（改）' }, 'device-z')
+      await deleteComment(created.commentId, '删掉', 'device-z')
+      expect(events).toHaveLength(3)
+
+      // 更新不存在的笔记不触发通知
+      await updateComment(999, { content: 'x' }, 'device-z')
+      expect(events).toHaveLength(3)
+    } finally {
+      unsubscribe()
+    }
   })
 
   it('写入前自动等待初始化完成，不会覆盖已有数据', async () => {

@@ -1,13 +1,26 @@
+import { lazy } from 'react'
 import { createHashRouter, Link, Navigate, useRouteError } from 'react-router-dom'
 import { Compass } from 'lucide-react'
 import { AppShell } from '~/components/AppShell'
 import { EmptyState } from '~/components/EmptyState'
-import { CalendarPage } from '~/pages/CalendarPage'
-import { CommentDetailPage } from '~/pages/CommentDetailPage'
 import { CommentsPage } from '~/pages/CommentsPage'
-import { HistoryPage } from '~/pages/HistoryPage'
-import { SettingsPage } from '~/pages/SettingsPage'
-import { TagsPage } from '~/pages/TagsPage'
+
+// 非首屏页面按路由懒加载；设置页（含 Notion SDK）不进入首屏主包
+const CalendarPage = lazy(() =>
+  import('~/pages/CalendarPage').then((module) => ({ default: module.CalendarPage })),
+)
+const CommentDetailPage = lazy(() =>
+  import('~/pages/CommentDetailPage').then((module) => ({ default: module.CommentDetailPage })),
+)
+const HistoryPage = lazy(() =>
+  import('~/pages/HistoryPage').then((module) => ({ default: module.HistoryPage })),
+)
+const SettingsPage = lazy(() =>
+  import('~/pages/SettingsPage').then((module) => ({ default: module.SettingsPage })),
+)
+const TagsPage = lazy(() =>
+  import('~/pages/TagsPage').then((module) => ({ default: module.TagsPage })),
+)
 
 function RouteErrorPage() {
   const error = useRouteError()

@@ -16,6 +16,19 @@ export type CommentStoreState = {
 let state: CommentStoreState = { loaded: false, comments: [] }
 let loading: Promise<void> | undefined
 const listeners = new Set<() => void>()
+const localChangeListeners = new Set<() => void>()
+
+/** 订阅本机笔记的写入（新建 / 更新 / 删除），用于自动触发增量同步 */
+export function onLocalChange(listener: () => void): () => void {
+  localChangeListeners.add(listener)
+  return () => {
+    localChangeListeners.delete(listener)
+  }
+}
+
+function notifyLocalChange(): void {
+  localChangeListeners.forEach((listener) => listener())
+}
 
 function emit(): void {
   listeners.forEach((listener) => listener())
@@ -80,6 +93,7 @@ export async function createComment(
   await ensureLoaded()
   const current = await saveCommentRow(input, deviceId)
   upsert(current)
+  notifyLocalChange()
   return current
 }
 
@@ -92,6 +106,7 @@ export async function updateComment(
   const updated = await updateCommentRow(commentId, patch, deviceId)
   if (updated) {
     upsert(updated)
+    notifyLocalChange()
   }
   return updated
 }
@@ -105,6 +120,7 @@ export async function deleteComment(
   const updated = await deleteCommentRow(commentId, reason, deviceId)
   if (updated) {
     upsert(updated)
+    localChangeListeners.forEach((listener) => listener())
   }
   return updated
 }

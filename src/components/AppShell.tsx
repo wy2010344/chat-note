@@ -1,3 +1,4 @@
+import { Suspense } from 'react'
 import { Link, Outlet, useLocation } from 'react-router-dom'
 import { CalendarDays, NotebookPen, Settings, Tags } from 'lucide-react'
 import { cn } from '~/lib/cn'
@@ -73,7 +74,15 @@ export function AppShell() {
 
       <div className="flex min-w-0 flex-1 flex-col">
         <main className="relative min-h-0 flex-1 overflow-hidden">
-          <Outlet />
+          <Suspense
+            fallback={
+              <div className="flex h-full items-center justify-center">
+                <span className="h-6 w-6 animate-spin rounded-full border-2 border-stone-200 border-t-orange-500" />
+              </div>
+            }
+          >
+            <Outlet />
+          </Suspense>
         </main>
 
         {/* 移动端底部导航 */}

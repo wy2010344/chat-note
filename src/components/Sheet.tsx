@@ -1,4 +1,4 @@
-import { useEffect, type ReactNode } from 'react'
+import { useEffect, useRef, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import { X } from 'lucide-react'
 import { useVisualViewportInset } from '~/hooks/useVisualViewportInset'
@@ -24,13 +24,58 @@ type SheetProps = {
  */
 export function Sheet({ title, subtitle, onClose, children, footer, className, size = 'md' }: SheetProps) {
   const inset = useVisualViewportInset()
+  const panelRef = useRef<HTMLDivElement | null>(null)
+  const onCloseRef = useRef(onClose)
+
+  useEffect(() => {
+    onCloseRef.current = onClose
+  }, [onClose])
 
   useEffect(() => {
     const id = Symbol('sheet')
     sheetStack.push(id)
+    const previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null
+    const panel = panelRef.current
+    const getFocusable = (): HTMLElement[] => {
+      if (!panel) {
+        return []
+      }
+      return Array.from(
+        panel.querySelectorAll<HTMLElement>(
+          'button:not([disabled]), [href], input:not([disabled]), textarea:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])',
+        ),
+      )
+    }
+    // 内容没有通过 autoFocus 自行聚焦时，把焦点移入弹层；关闭时再恢复到原来的元素
+    if (panel && !panel.contains(document.activeElement)) {
+      const focusable = getFocusable()
+      ;(focusable[0] ?? panel).focus()
+    }
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape' && sheetStack[sheetStack.length - 1] === id) {
-        onClose()
+      if (sheetStack[sheetStack.length - 1] !== id) {
+        return
+      }
+      if (event.key === 'Escape') {
+        onCloseRef.current()
+        return
+      }
+      if (event.key === 'Tab') {
+        const focusable = getFocusable()
+        if (!focusable.length) {
+          event.preventDefault()
+          panel?.focus()
+          return
+        }
+        const first = focusable[0]
+        const last = focusable[focusable.length - 1]
+        const active = document.activeElement
+        if (event.shiftKey && (active === first || !panel?.contains(active))) {
+          event.preventDefault()
+          last.focus()
+        } else if (!event.shiftKey && (active === last || !panel?.contains(active))) {
+          event.preventDefault()
+          first.focus()
+        }
       }
     }
     window.addEventListener('keydown', onKeyDown)
@@ -40,8 +85,11 @@ export function Sheet({ title, subtitle, onClose, children, footer, className, s
       if (index >= 0) {
         sheetStack.splice(index, 1)
       }
+      if (previousFocus && document.contains(previousFocus)) {
+        previousFocus.focus()
+      }
     }
-  }, [onClose])
+  }, [])
 
   return createPortal(
     <div
@@ -57,9 +105,11 @@ export function Sheet({ title, subtitle, onClose, children, footer, className, s
         onClick={onClose}
       />
       <div
+        ref={panelRef}
+        tabIndex={-1}
         style={{ marginBottom: inset > 0 ? inset : undefined }}
         className={cn(
-          'animate-sheet-up relative flex max-h-[92dvh] w-full flex-col overflow-hidden rounded-t-[28px] border border-stone-200/70 bg-white shadow-2xl dark:border-stone-800 dark:bg-stone-900',
+          'animate-sheet-up relative flex max-h-[92dvh] w-full flex-col overflow-hidden rounded-t-[28px] border border-stone-200/70 bg-white shadow-2xl outline-none dark:border-stone-800 dark:bg-stone-900',
           size === 'md' ? 'md:max-w-lg md:rounded-[28px]' : 'md:max-w-sm md:rounded-[28px]',
           className,
         )}

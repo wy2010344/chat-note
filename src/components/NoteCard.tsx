@@ -23,8 +23,20 @@ export function NoteCard({ comment, query, onTagClick, showActions = true }: Not
 
   return (
     <article
+      role="link"
+      tabIndex={0}
+      aria-label={`查看笔记 #${comment.commentId}`}
       onClick={() => navigate(detailPath)}
-      className="group cursor-pointer rounded-2xl border border-stone-200/80 bg-white p-4 shadow-[0_1px_2px_rgba(28,25,23,0.04)] transition hover:border-stone-300 hover:shadow-md active:scale-[0.99] dark:border-stone-800 dark:bg-stone-900 dark:hover:border-stone-700"
+      onKeyDown={(event) => {
+        if (event.target !== event.currentTarget) {
+          return
+        }
+        if (event.key === 'Enter' || event.key === ' ') {
+          event.preventDefault()
+          navigate(detailPath)
+        }
+      }}
+      className="group cursor-pointer rounded-2xl border border-stone-200/80 bg-white p-4 shadow-[0_1px_2px_rgba(28,25,23,0.04)] transition hover:border-stone-300 hover:shadow-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-500/40 active:scale-[0.99] dark:border-stone-800 dark:bg-stone-900 dark:hover:border-stone-700"
     >
       {referCommentIds.length > 0 && (
         <div className="mb-2 flex flex-wrap gap-1.5">

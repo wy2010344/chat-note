@@ -4,9 +4,13 @@ import { RouterProvider } from 'react-router-dom'
 import '~/styles/index.css'
 import { router } from '~/App'
 import { ensureLoaded } from '~/db/commentStore'
-import { autoSync } from '~/lib/notion/sync'
 
 void ensureLoaded()
+
+// 请求持久化存储，降低浏览器在存储紧张时清理 IndexedDB 导致未同步数据丢失的风险
+if (navigator.storage?.persist) {
+  navigator.storage.persist().catch(() => undefined)
+}
 
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
@@ -14,5 +18,7 @@ createRoot(document.getElementById('root')!).render(
   </StrictMode>,
 )
 
-// 启动时先拉取 Notion 远程新增记录增量合并到本机；推送保持原逻辑（距上次同步超过 12 小时才推送）
-autoSync()
+// 启动时异步加载同步模块并触发增量同步（拆包，避免 Notion SDK 阻塞首屏）
+void import('~/lib/notion/sync')
+  .then(({ autoSync }) => autoSync())
+  .catch(() => undefined)

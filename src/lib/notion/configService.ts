@@ -26,6 +26,8 @@ export type RemoteBatch = {
   fromId?: number
   toId?: number
   createTime?: number
+  /** Notion 页面创建时间（ISO 字符串），用于服务端增量拉取水位 */
+  createdAt?: string
   deviceId?: string
 }
 
@@ -108,17 +110,20 @@ export class NotionConfigService {
     }
 
     // 创建配置记录
-    const page = await this.client.pages.create({
+    const page = (await this.client.pages.create({
       parent: { type: 'database_id', database_id: NOTION_CONFIG_DATABASE_ID },
       properties: {
         environment: notionWriteRichText(mode),
         title: notionWriteTitle(this.key),
         value: notionWriteRichText('{}'),
       },
-    } as any)
+    } as any)) as any
+    if (!page?.id || page.object === 'error') {
+      throw new Error('Notion 未返回配置记录 id，请稍后重试')
+    }
 
     // 创建同步子库（新增 deviceId 字段）
-    const created = await this.client.databases.create({
+    const created = (await this.client.databases.create({
       parent: { type: 'page_id', page_id: page.id },
       title: [{ type: 'text', text: { content: this.key } }],
       properties: {
@@ -129,7 +134,10 @@ export class NotionConfigService {
         createTime: { number: {} },
         deviceId: { rich_text: {} },
       },
-    } as any)
+    } as any)) as any
+    if (!created?.id || created.object === 'error') {
+      throw new Error('Notion 未返回同步子库 id，请稍后重试')
+    }
 
     const table: SyncTable = {
       notionDBId: created.id,
@@ -211,7 +219,7 @@ export class NotionConfigService {
     const table = await this.getConfig()
     const deviceId = getDeviceId()
     const createTime = Date.now()
-    await this.client.pages.create({
+    const created = (await this.client.pages.create({
       parent: { type: 'database_id', database_id: table.notionDBId },
       properties: {
         title: notionWriteTitle(
@@ -223,32 +231,55 @@ export class NotionConfigService {
         createTime: { number: createTime },
         deviceId: notionWriteRichText(deviceId),
       },
-    } as any)
+    } as any)) as any
+    // 只有 Notion 明确返回了新页面 id 才算写入成功；失败时抛错并保持游标不变，下次会继续推送这批记录
+    if (!created?.id || created.object === 'error') {
+      throw new Error('Notion 未确认写入同步记录，本地同步游标保持不变，稍后会自动重试')
+    }
     localStorage.setItem(this.lastSyncIdKey, toId + '')
   }
 
   /**
-   * 拉取 Notion 同步子库中的全部批次（只读，不修改 lastSyncId）。
-   * 每个批次保留 Notion 页面 id，用于增量拉取时跳过已经合并过的批次。
+   * 拉取 Notion 同步子库中的批次（只读，不修改 lastSyncId）。
+   * @param since 可选的服务端增量水位（Notion 页面 created_time，ISO 字符串）：
+   *   传入后只查询该时间及之后创建的批次，避免每次启动都全量扫描所有历史批次。
+   * 每个批次保留 Notion 页面 id 与 created_time，用于本地幂等去重和推进水位。
    */
-  async fetchRemoteBatches(): Promise<RemoteBatch[]> {
+  async fetchRemoteBatches(since?: string): Promise<RemoteBatch[]> {
     if (typeof navigator !== 'undefined' && !navigator.onLine) {
       throw new Error('当前离线，无法从 Notion 拉取数据')
     }
     const info = await this.getConfig()
     const batches: RemoteBatch[] = []
+    const filter = since
+      ? {
+          and: [
+            { property: 'toId', number: { greater_than: 0 } },
+            { timestamp: 'created_time', created_time: { on_or_after: since } },
+          ],
+        }
+      : {
+          property: 'toId',
+          number: { greater_than: 0 },
+        }
     let cursor: string | undefined
     for (;;) {
-      const resp = (await this.client.databases.query({
-        database_id: info.notionDBId,
-        sorts: [{ property: 'toId', direction: 'ascending' }],
-        filter: {
-          number: { greater_than: 0 },
-          property: 'toId',
-        },
-        page_size: PAGE_SIZE,
-        ...(cursor ? { start_cursor: cursor } : {}),
-      } as any)) as any
+      let resp: any
+      try {
+        resp = (await this.client.databases.query({
+          database_id: info.notionDBId,
+          sorts: [{ property: 'toId', direction: 'ascending' }],
+          filter,
+          page_size: PAGE_SIZE,
+          ...(cursor ? { start_cursor: cursor } : {}),
+        } as any)) as any
+      } catch (err: unknown) {
+        // 兼容性兜底：若服务端/代理不支持 created_time 过滤导致增量查询失败，退回全量查询（本地仍按签名幂等去重）
+        if (since) {
+          return this.fetchRemoteBatches()
+        }
+        throw err
+      }
       for (const result of resp.results ?? []) {
         const pageId = typeof result?.id === 'string' && result.id ? result.id : undefined
         if (!pageId) {
@@ -271,12 +302,17 @@ export class NotionConfigService {
         const fromId = Number(result.properties?.fromId?.number)
         const toId = Number(result.properties?.toId?.number)
         const createTime = Number(result.properties?.createTime?.number)
+        const createdAt =
+          typeof result.created_time === 'string' && result.created_time
+            ? result.created_time
+            : undefined
         batches.push({
           pageId,
           rows: parsed,
           ...(Number.isFinite(fromId) ? { fromId } : {}),
           ...(Number.isFinite(toId) ? { toId } : {}),
           ...(Number.isFinite(createTime) ? { createTime } : {}),
+          ...(createdAt ? { createdAt } : {}),
           deviceId: result.properties?.deviceId
             ? notionReadRichText(result.properties.deviceId)
             : '',
@@ -297,33 +333,5 @@ export class NotionConfigService {
   async fetchRemoteRecords(): Promise<any[]> {
     const batches = await this.fetchRemoteBatches()
     return batches.flatMap((batch) => batch.rows)
-  }
-
-  /** 从 Notion 拉取历史记录（保留原方法，供后续恢复数据使用） */
-  async getRecord(
-    callback: (list: any[]) => Promise<any>,
-    toId = 0,
-  ): Promise<void> {
-    const info = await this.getConfig()
-    const resp = await this.client.databases.query({
-      database_id: info.notionDBId,
-      sorts: [{ property: 'toId', direction: 'ascending' }],
-      filter: {
-        number: { greater_than: toId },
-        property: 'toId',
-      },
-      page_size: PAGE_SIZE,
-    } as any)
-    const out: { id: number }[] = resp.results.flatMap((result: any) => {
-      return SuperJSON.parse(notionReadRichText(result.properties.content))
-    })
-    await callback(out)
-    const lastId = out.length ? this.merge.getId(out.at(-1)) : undefined
-    if (lastId) {
-      localStorage.setItem(this.lastSyncIdKey, lastId + '')
-    }
-    if (resp.results.length === PAGE_SIZE && lastId) {
-      return this.getRecord(callback, lastId)
-    }
   }
 }

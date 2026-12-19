@@ -232,4 +232,59 @@ describe('Notion 同步服务（保持原逻辑 + 设备 ID 追踪）', () => {
     // 只读拉取不应推进同步游标
     expect(localStorage.getItem('comments_notion_lastSyncId')).toBeNull()
   })
+
+  it('传入水位时按 created_time 增量查询，并在批次中保留 createdAt', async () => {
+    const table: SyncTable = {
+      notionDBId: 'sync-db',
+      properties: { deviceId: { id: 'deviceId' } },
+    }
+    localStorage.setItem(CONFIG_KEY, SuperJSON.stringify(table))
+    const query = vi.fn(async (_args: any) => ({
+      results: [
+        {
+          id: 'batch-new',
+          created_time: '2025-02-01T00:00:00.000Z',
+          properties: {
+            content: {
+              rich_text: [{ plain_text: SuperJSON.stringify([{ id: 1 }]) }],
+            },
+          },
+        },
+      ],
+      has_more: false,
+    }))
+    const fake = createFakeClient({ query })
+    const service = new NotionConfigService(CONFIG_KEY, createMerge([]), fake.client)
+
+    const batches = await service.fetchRemoteBatches('2025-01-01T00:00:00.000Z')
+    expect(query.mock.calls[0][0].filter).toEqual({
+      and: [
+        { property: 'toId', number: { greater_than: 0 } },
+        {
+          timestamp: 'created_time',
+          created_time: { on_or_after: '2025-01-01T00:00:00.000Z' },
+        },
+      ],
+    })
+    expect(batches[0].createdAt).toBe('2025-02-01T00:00:00.000Z')
+    expect(batches[0].pageId).toBe('batch-new')
+  })
+
+  it('写入未返回有效页面 id 时抛错且不推进同步游标，避免漏同步', async () => {
+    const table: SyncTable = {
+      notionDBId: 'sync-db',
+      properties: { deviceId: { id: 'deviceId' } },
+    }
+    localStorage.setItem(CONFIG_KEY, SuperJSON.stringify(table))
+    const pageCreate = vi.fn(async () => ({ object: 'error', message: 'boom' }))
+    const fake = createFakeClient({ pageCreate })
+    const service = new NotionConfigService(
+      CONFIG_KEY,
+      createMerge([{ id: 1, content: 'a' }]),
+      fake.client,
+    )
+
+    await expect(service.syncToRemote()).rejects.toThrow('未确认写入')
+    expect(localStorage.getItem('comments_notion_lastSyncId')).toBeNull()
+  })
 })

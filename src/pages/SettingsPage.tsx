@@ -184,9 +184,10 @@ export function SettingsPage() {
                   </span>
                 </div>
                 <p className="mt-1 text-xs leading-5 text-stone-500 dark:text-stone-400">
-                  应用启动、恢复联网或点击同步时，会先拉取 Notion 同步库中的新批次并按历史链增量合并到本机（只追加，不覆盖本机已有笔记），再把本机新增记录推送上去；推送保持距上次检查超过
-                  12 小时才自动触发的原逻辑。开发模式（vite dev）连接的是 Notion 中 environment=development
-                  的同步库，与原开发环境一致。
+                  应用启动、恢复联网、切回前台、本地编辑或点击同步时都会自动执行增量同步：先按远程创建时间水位只拉取
+                  Notion 中的新批次，按历史链幂等合并到本机（只追加，不覆盖本机已有笔记），再推送本机新增记录。同步失败不会推进游标，并会每
+                  5 分钟自动重试，确保未同步数据不会丢失。开发模式（vite dev）连接的是 Notion 中
+                  environment=development 的同步库，与原开发环境一致。
                 </p>
 
                 <dl className="mt-3 grid grid-cols-1 gap-1.5 rounded-xl bg-stone-50 px-3 py-2.5 text-xs sm:grid-cols-2 dark:bg-stone-950/70">
@@ -205,7 +206,7 @@ export function SettingsPage() {
                     </dd>
                   </div>
                   <div className="flex items-center justify-between gap-2 sm:justify-start sm:gap-1.5">
-                    <dt className="text-stone-400">上次推送检查</dt>
+                    <dt className="text-stone-400">上次同步完成</dt>
                     <dd className="text-stone-600 dark:text-stone-300">
                       {syncState.lastSyncAt
                         ? `${formatDateTime(syncState.lastSyncAt)}（${fromNow(syncState.lastSyncAt)}）`

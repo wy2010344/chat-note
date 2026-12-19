@@ -1,8 +1,19 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { db } from '~/db/db'
 import { getHistory } from '~/db/comments'
-import { getCommentsSnapshot, reloadComments, resetCommentStore } from '~/db/commentStore'
-import { getNotionSyncSnapshot, readAppliedBatches, restoreFromNotion, syncNow } from './sync'
+import {
+  createComment,
+  getCommentsSnapshot,
+  reloadComments,
+  resetCommentStore,
+} from '~/db/commentStore'
+import {
+  getNotionSyncSnapshot,
+  readAppliedBatches,
+  readPullWatermark,
+  restoreFromNotion,
+  syncNow,
+} from './sync'
 
 const mocks = vi.hoisted(() => ({
   fetchRemoteBatches: vi.fn(),
@@ -126,7 +137,7 @@ describe('Notion 拉取 + 推送同步流程', () => {
     expect(history[1].imported).toBe(true)
   })
 
-  it('推送成功后更新推送游标与状态；未到 12 小时的自动同步只拉取不推送', async () => {
+  it('每次同步都会推送本机新增并更新推送游标与状态', async () => {
     mocks.fetchRemoteBatches.mockResolvedValue([])
     mocks.syncToRemote.mockImplementation(async () => {
       localStorage.setItem('comments_notion_lastSyncId', '7')
@@ -136,11 +147,14 @@ describe('Notion 拉取 + 推送同步流程', () => {
     const manual = await syncNow()
     expect(manual).toEqual({ pushed: true, addedRows: 0, addedNotes: 0, pulledBatches: 0 })
     expect(getNotionSyncSnapshot().lastRecordId).toBe(7)
+    expect(mocks.syncToRemote).toHaveBeenCalledTimes(1)
 
-    mocks.syncToRemote.mockClear()
-    const pullOnly = await syncNow({ push: false })
-    expect(pullOnly.pushed).toBe(false)
-    expect(mocks.syncToRemote).not.toHaveBeenCalled()
+    // 再次同步仍然执行推送检查，保证刚产生的本地记录不会被长时间节流挡住
+    mocks.fetchRemoteBatches.mockResolvedValue([])
+    mocks.syncToRemote.mockResolvedValueOnce(false)
+    const next = await syncNow()
+    expect(next.pushed).toBe(false)
+    expect(mocks.syncToRemote).toHaveBeenCalledTimes(2)
   })
 
   it('离线时直接返回离线结果，不发起拉取也不报错', async () => {
@@ -162,13 +176,15 @@ describe('Notion 拉取 + 推送同步流程', () => {
     }
   })
 
-  it('拉取失败时状态变为 error；下次重试成功后恢复', async () => {
+  it('拉取失败时状态变为 error，但仍会尝试推送本机未同步数据；下次重试成功后恢复', async () => {
     mocks.fetchRemoteBatches.mockRejectedValueOnce(new Error('proxy down'))
+    mocks.syncToRemote.mockResolvedValueOnce(true)
     const failed = await syncNow()
-    expect(failed.addedRows).toBe(0)
+    expect(failed).toEqual({ pushed: true, addedRows: 0, addedNotes: 0, pulledBatches: 0 })
     expect(getNotionSyncSnapshot().status).toBe('error')
-    expect(getNotionSyncSnapshot().error).toBe('proxy down')
-    expect(mocks.syncToRemote).not.toHaveBeenCalled()
+    expect(getNotionSyncSnapshot().error).toContain('拉取失败：proxy down')
+    // 拉取失败不能阻塞本机数据推送
+    expect(mocks.syncToRemote).toHaveBeenCalledTimes(1)
 
     mocks.fetchRemoteBatches.mockResolvedValue([])
     await syncNow()
@@ -208,5 +224,95 @@ describe('Notion 拉取 + 推送同步流程', () => {
     expect(next).toEqual({ pushed: false, addedRows: 0, addedNotes: 0, pulledBatches: 0 })
     expect(await db.comments.count()).toBe(2)
     expect(await db.currentComments.count()).toBe(1)
+  })
+
+  it('按 created_time 水位做服务端增量拉取，并随新批次推进水位', async () => {
+    mocks.fetchRemoteBatches.mockResolvedValue([
+      {
+        pageId: 'page-1',
+        createdAt: '2025-01-01T00:00:00.000Z',
+        rows: [
+          remoteRow({
+            id: 1,
+            createTime: '2025-01-01T00:00:00.000Z',
+            content: { content: '远程 v1', tags: [], referCommentIds: [] },
+          }),
+        ],
+      },
+    ])
+    await syncNow()
+    expect(mocks.fetchRemoteBatches).toHaveBeenLastCalledWith(undefined)
+    expect(readPullWatermark()).toBe('2025-01-01T00:00:00.000Z')
+
+    mocks.fetchRemoteBatches.mockResolvedValue([
+      {
+        pageId: 'page-2',
+        createdAt: '2025-01-02T00:00:00.000Z',
+        rows: [
+          remoteRow({
+            id: 2,
+            beforeId: 1,
+            createTime: '2025-01-02T00:00:00.000Z',
+            content: { content: '远程 v2', tags: [], referCommentIds: [] },
+          }),
+        ],
+      },
+    ])
+    const incremental = await syncNow()
+    expect(mocks.fetchRemoteBatches).toHaveBeenLastCalledWith('2025-01-01T00:00:00.000Z')
+    expect(incremental).toEqual({ pushed: false, addedRows: 1, addedNotes: 0, pulledBatches: 1 })
+    expect(readPullWatermark()).toBe('2025-01-02T00:00:00.000Z')
+
+    // 没有新批次时只发一次增量查询，水位保持不变
+    mocks.fetchRemoteBatches.mockResolvedValue([])
+    const empty = await syncNow()
+    expect(empty).toEqual({ pushed: false, addedRows: 0, addedNotes: 0, pulledBatches: 0 })
+    expect(mocks.fetchRemoteBatches).toHaveBeenLastCalledWith('2025-01-02T00:00:00.000Z')
+    expect(readPullWatermark()).toBe('2025-01-02T00:00:00.000Z')
+  })
+
+  it('本地数据库为空但同步游标还在时自愈重置，重新拉取远程数据', async () => {
+    localStorage.setItem('comments_notion_applied_batches', JSON.stringify(['page-old']))
+    localStorage.setItem('comments_notion_pull_watermark', '2025-01-01T00:00:00.000Z')
+    localStorage.setItem('comments_notion_lastSyncId', '42')
+    mocks.fetchRemoteBatches.mockResolvedValue([
+      {
+        pageId: 'page-old',
+        createdAt: '2025-01-01T00:00:00.000Z',
+        rows: [
+          remoteRow({
+            id: 1,
+            createTime: '2025-01-01T00:00:00.000Z',
+            content: { content: '被清空前的远程笔记', tags: [], referCommentIds: [] },
+          }),
+        ],
+      },
+    ])
+
+    const outcome = await syncNow()
+    expect(mocks.fetchRemoteBatches).toHaveBeenLastCalledWith(undefined)
+    expect(outcome).toEqual({ pushed: false, addedRows: 1, addedNotes: 1, pulledBatches: 1 })
+    expect(await db.comments.count()).toBe(1)
+    expect(await db.currentComments.count()).toBe(1)
+    expect(readAppliedBatches()).toEqual(['page-old'])
+    expect(readPullWatermark()).toBe('2025-01-01T00:00:00.000Z')
+    expect(localStorage.getItem('comments_notion_lastSyncId')).toBeNull()
+  })
+
+  it('推送游标超出本地最大行 id 时自愈重置，避免新记录一直小于游标而漏推', async () => {
+    const created = await createComment({ content: '本地笔记' }, 'device-local')
+    expect(created.id).toBe(1)
+    localStorage.setItem('comments_notion_lastSyncId', '99')
+    mocks.fetchRemoteBatches.mockResolvedValue([])
+    let cursorAtPush: string | null = 'not-called'
+    mocks.syncToRemote.mockImplementation(async () => {
+      cursorAtPush = localStorage.getItem('comments_notion_lastSyncId')
+      localStorage.setItem('comments_notion_lastSyncId', '1')
+      return true
+    })
+
+    await syncNow()
+    expect(cursorAtPush).toBeNull()
+    expect(localStorage.getItem('comments_notion_lastSyncId')).toBe('1')
   })
 })

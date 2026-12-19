@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { Check, Flag, Link2, Loader2, Trash2, X } from 'lucide-react'
 import type { CommentContent, CurrentComment } from '~/db/db'
 import { createComment, deleteComment, updateComment } from '~/db/commentStore'
@@ -35,6 +35,23 @@ function draftKeyFor(comment?: CurrentComment, initialReferId?: number): string 
     return `edit:${comment.commentId}`
   }
   return initialReferId ? `new:${initialReferId}` : 'new'
+}
+
+/** 草稿写入/清除做异常保护：存储不可用或配额满时不影响编辑与保存 */
+function saveDraft(draft: Draft): void {
+  try {
+    localStorage.setItem(DRAFT_KEY, JSON.stringify(draft))
+  } catch {
+    // 忽略：本地数据库仍然是主存储
+  }
+}
+
+function clearDraftStorage(): void {
+  try {
+    localStorage.removeItem(DRAFT_KEY)
+  } catch {
+    // 忽略
+  }
 }
 
 /** 读取未提交草稿（仅当草稿属于当前编辑对象时恢复）或编辑对象本身的内容 */
@@ -101,13 +118,16 @@ export function ComposeSheet({ comment, initialReferId, onClose }: ComposeSheetP
   const [error, setError] = useState<string | null>(null)
   const textareaRef = useRef<HTMLTextAreaElement | null>(null)
   const { active } = useActiveComments()
-  const suggestions = collectTagCounts(active).map((item) => item.tag)
+  const suggestions = useMemo(
+    () => collectTagCounts(active).map((item) => item.tag),
+    [active],
+  )
 
   // 草稿持久化：刷新或意外退出后可恢复，提交 / 删除时清除
   useEffect(() => {
     const empty = !content && !tags.length && !referCommentIds.length && !step && !stepReason
     if (empty) {
-      localStorage.removeItem(DRAFT_KEY)
+      clearDraftStorage()
       return
     }
     const draft: Draft = {
@@ -118,7 +138,7 @@ export function ComposeSheet({ comment, initialReferId, onClose }: ComposeSheetP
       step,
       stepReason,
     }
-    localStorage.setItem(DRAFT_KEY, JSON.stringify(draft))
+    saveDraft(draft)
   }, [initial.key, content, tags, referCommentIds, step, stepReason])
 
   useEffect(() => {
@@ -130,13 +150,13 @@ export function ComposeSheet({ comment, initialReferId, onClose }: ComposeSheetP
     element.style.height = `${Math.max(150, element.scrollHeight)}px`
   }, [content])
 
-  const clearDraft = () => localStorage.removeItem(DRAFT_KEY)
+  const clearDraft = () => clearDraftStorage()
 
   // 通过浏览器返回键 / 路由变化关闭弹窗（组件卸载）时同样丢弃草稿；
   // 页面刷新不会触发 React 卸载清理，因此草稿仍可在刷新后恢复
   useEffect(() => {
     return () => {
-      localStorage.removeItem(DRAFT_KEY)
+      clearDraftStorage()
     }
   }, [])
 
